@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import List
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import RedirectResponse
@@ -10,7 +10,13 @@ from fastapi.responses import RedirectResponse
 from . import __version__, schemas
 from .model import ModelError
 from .serializers import check_result
-from .service import Registration, RegistrationStore, SlotSpec, run_evaluation
+from .service import (
+    CommittedRegistration,
+    RegistrationStore,
+    SlotNotFound,
+    SlotSpec,
+    run_evaluation,
+)
 
 APP_TITLE = "石膏试浇排气预检"
 APP_DESCRIPTION = """
@@ -30,8 +36,11 @@ APP_DESCRIPTION = """
    （`blocked_row`、`blocked_pour_step`）和腔格（`blocked_row_cells`、`blocked_cells`）。
 
 `POST /registrations` 可登记并预检，随后用
-`PATCH /registrations/{reg_id}/slots/{slot_id}` 改排量或堵槽，
-服务端保留登记并立即重算。
+`PATCH /registrations/{reg_id}/slots/{slot_id}` 改排量或堵槽：
+只改传入的字段，未传字段保持现值；同一登记的并发保存会被串行合并，
+不会互相覆盖。新槽值与两种口径的预检结果一起生效，回包即本次保存的
+登记与结果（`revision` 逐次递增）；复算期间读取该登记仍返回上次生效的
+槽值与结论，复算报错只退回当次请求，登记保持原状。
 """
 
 app = FastAPI(
@@ -68,11 +77,13 @@ def _specs(payload: schemas.PrecheckIn) -> List[SlotSpec]:
     ]
 
 
-def _serialize_registration(reg: Registration) -> schemas.RegistrationOut:
-    evaluation = run_evaluation(reg.mask, reg.slots, reg.sharing_policy)
-    primary = evaluation.primary
+def _serialize_committed(committed: CommittedRegistration) -> schemas.RegistrationOut:
+    """Render exactly one committed (registration, evaluation) pair."""
+    reg = committed.registration
+    evaluation = committed.evaluation
     return schemas.RegistrationOut(
         id=reg.id,
+        revision=committed.revision,
         mask=list(reg.mask),
         slots=[
             schemas.SlotIn(
@@ -84,7 +95,7 @@ def _serialize_registration(reg: Registration) -> schemas.RegistrationOut:
             for s in reg.slots
         ],
         sharing_policy=reg.sharing_policy,  # type: ignore[arg-type]
-        result=check_result(primary, evaluation),
+        result=check_result(evaluation.primary, evaluation),
     )
 
 
@@ -114,11 +125,10 @@ def precheck(payload: schemas.PrecheckIn) -> schemas.CheckResultOut:
 )
 def create_registration(payload: schemas.PrecheckIn) -> schemas.RegistrationOut:
     try:
-        _evaluate_payload(payload)  # validate geometry before storing
+        committed = store.create(payload.mask, _specs(payload), payload.sharing_policy)
     except ModelError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
-    record = store.create(payload.mask, _specs(payload), payload.sharing_policy)
-    return _serialize_registration(record)
+    return _serialize_committed(committed)
 
 
 @app.get(
@@ -128,12 +138,13 @@ def create_registration(payload: schemas.PrecheckIn) -> schemas.RegistrationOut:
 )
 def list_registrations() -> schemas.RegistrationList:
     summaries = []
-    for reg in store.list():
-        evaluation = run_evaluation(reg.mask, reg.slots, reg.sharing_policy)
-        result = evaluation.primary
+    for committed in store.list():
+        reg = committed.registration
+        result = committed.evaluation.primary
         summaries.append(
             schemas.RegistrationSummary(
                 id=reg.id,
+                revision=committed.revision,
                 rows=len(reg.mask),
                 cols=len(reg.mask[0]) if reg.mask else 0,
                 slot_count=len(reg.slots),
@@ -148,36 +159,36 @@ def list_registrations() -> schemas.RegistrationList:
 @app.get(
     "/registrations/{reg_id}",
     response_model=schemas.RegistrationOut,
-    summary="读取登记并按当前排量复算",
+    summary="读取登记上次生效的槽值与结论",
 )
 def get_registration(reg_id: str) -> schemas.RegistrationOut:
-    record = store.get(reg_id)
-    if record is None:
+    committed = store.get(reg_id)
+    if committed is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="登记不存在")
-    return _serialize_registration(record)
+    return _serialize_committed(committed)
 
 
 @app.patch(
     "/registrations/{reg_id}/slots/{slot_id}",
     response_model=schemas.RegistrationOut,
-    summary="改一条槽的排量或堵槽，保留登记并重算",
+    summary="改一条槽的排量或堵槽：只改传入字段，保留登记并重算",
 )
 def patch_slot(reg_id: str, slot_id: str, patch: schemas.SlotPatch) -> schemas.RegistrationOut:
-    record = store.get(reg_id)
-    if record is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="登记不存在")
-    current: Dict[str, SlotSpec] = {s.slot_id: s for s in record.slots}
-    if slot_id not in current:
+    try:
+        committed = store.patch_slot(
+            reg_id,
+            slot_id,
+            displacement=patch.displacement,
+            blocked=patch.blocked,
+        )
+    except SlotNotFound:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"登记中没有槽 {slot_id!r}",
         )
-    updated_spec = current[slot_id].with_patch(patch.displacement, patch.blocked)
-    try:
-        new_specs = [updated_spec if s.slot_id == slot_id else s for s in record.slots]
-        run_evaluation(record.mask, new_specs, record.sharing_policy)
     except ModelError as exc:
+        # 复算报错只退回这一笔；登记保持上次生效的槽值与结论。
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
-    updated = store.update_slots(reg_id, {slot_id: updated_spec})
-    assert updated is not None
-    return _serialize_registration(updated)
+    if committed is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="登记不存在")
+    return _serialize_committed(committed)

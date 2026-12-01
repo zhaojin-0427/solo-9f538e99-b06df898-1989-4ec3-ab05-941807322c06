@@ -65,51 +65,21 @@ class Evaluation:
         return sorted(result)
 
 
-class RegistrationStore:
-    """Thread-safe in-memory store.  Registrations survive failed pre-checks."""
+@dataclass(frozen=True)
+class CommittedRegistration:
+    """A registration and the evaluation that took effect together with it.
 
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._items: Dict[str, Registration] = {}
+    The pair is committed (and replaced) atomically, so readers always see
+    slot values and pre-check conclusions that belong to the same save.
+    """
 
-    def create(
-        self,
-        mask: Sequence[str],
-        slots: Sequence[SlotSpec],
-        sharing_policy: str,
-    ) -> Registration:
-        record = Registration(
-            id=uuid.uuid4().hex,
-            mask=tuple(mask),
-            slots=tuple(slots),
-            sharing_policy=sharing_policy,
-        )
-        with self._lock:
-            self._items[record.id] = record
-        return record
+    registration: Registration
+    evaluation: Evaluation
+    revision: int
 
-    def get(self, reg_id: str) -> Optional[Registration]:
-        with self._lock:
-            return self._items.get(reg_id)
 
-    def list(self) -> List[Registration]:
-        with self._lock:
-            return list(self._items.values())
-
-    def update_slots(self, reg_id: str, patches: Dict[str, SlotSpec]) -> Optional[Registration]:
-        with self._lock:
-            current = self._items.get(reg_id)
-            if current is None:
-                return None
-            new_slots = tuple(patches.get(s.slot_id, s) for s in current.slots)
-            updated = Registration(
-                id=current.id,
-                mask=current.mask,
-                slots=new_slots,
-                sharing_policy=current.sharing_policy,
-            )
-            self._items[reg_id] = updated
-            return updated
+class SlotNotFound(KeyError):
+    """The registration exists but has no slot with this id."""
 
 
 def run_evaluation(
@@ -121,3 +91,114 @@ def run_evaluation(
     pooled = evaluate(mask, model_slots, sharing_policy="pooled")
     per_pocket = evaluate(mask, model_slots, sharing_policy="per_pocket")
     return Evaluation(pooled=pooled, per_pocket=per_pocket, policy=policy)
+
+
+class RegistrationStore:
+    """Thread-safe in-memory store.  Registrations survive failed pre-checks.
+
+    Concurrency contract
+    --------------------
+    * Each registration has its own lock.  ``patch_slot`` holds it for the
+      whole read-merge-evaluate-commit cycle, so two concurrent patches to
+      the same slot (or to different slots of one registration) are
+      serialised and each patch only merges the fields it carries -- a
+      later save cannot silently revert a field it never touched.
+    * The committed ``(registration, evaluation)`` pair is swapped in one
+      assignment.  Readers never take the per-registration lock, so while
+      a recompute is running they still see the last committed slot values
+      together with the conclusions that were computed for them, and
+      patches to *other* registrations proceed untouched.
+    * If the recompute raises, nothing is committed: only that one request
+      is rolled back, the previously committed pair stays in effect.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()  # guards the two maps below
+        self._items: Dict[str, CommittedRegistration] = {}
+        self._locks: Dict[str, threading.Lock] = {}
+
+    def _lock_for(self, reg_id: str) -> threading.Lock:
+        with self._guard:
+            lock = self._locks.get(reg_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[reg_id] = lock
+            return lock
+
+    def create(
+        self,
+        mask: Sequence[str],
+        slots: Sequence[SlotSpec],
+        sharing_policy: str,
+    ) -> CommittedRegistration:
+        """Evaluate, then store the pair.  Raises ModelError before storing."""
+        specs = tuple(slots)
+        evaluation = run_evaluation(mask, specs, sharing_policy)
+        committed = CommittedRegistration(
+            registration=Registration(
+                id=uuid.uuid4().hex,
+                mask=tuple(mask),
+                slots=specs,
+                sharing_policy=sharing_policy,
+            ),
+            evaluation=evaluation,
+            revision=1,
+        )
+        with self._guard:
+            self._items[committed.registration.id] = committed
+        return committed
+
+    def get(self, reg_id: str) -> Optional[CommittedRegistration]:
+        """The last committed pair; never blocks on an ongoing recompute."""
+        with self._guard:
+            return self._items.get(reg_id)
+
+    def list(self) -> List[CommittedRegistration]:
+        with self._guard:
+            return list(self._items.values())
+
+    def patch_slot(
+        self,
+        reg_id: str,
+        slot_id: str,
+        displacement: Optional[int],
+        blocked: Optional[bool],
+    ) -> Optional[CommittedRegistration]:
+        """Merge one slot patch into the latest committed state and recommit.
+
+        Returns ``None`` when the registration does not exist, raises
+        ``SlotNotFound`` when the slot is unknown, and re-raises
+        ``ModelError`` from the recompute without committing anything.
+        On success the returned pair is exactly what this save committed.
+        """
+        lock = self._lock_for(reg_id)
+        with lock:
+            committed = self._items.get(reg_id)
+            if committed is None:
+                return None
+            current = committed.registration
+            specs = list(current.slots)
+            index = next(
+                (i for i, s in enumerate(specs) if s.slot_id == slot_id),
+                None,
+            )
+            if index is None:
+                raise SlotNotFound(slot_id)
+            specs[index] = specs[index].with_patch(displacement, blocked)
+            new_slots = tuple(specs)
+            # Recompute before committing: an infeasible result is stored,
+            # but a ModelError aborts this patch and leaves the previous
+            # committed pair untouched.
+            evaluation = run_evaluation(current.mask, new_slots, current.sharing_policy)
+            updated = CommittedRegistration(
+                registration=Registration(
+                    id=current.id,
+                    mask=current.mask,
+                    slots=new_slots,
+                    sharing_policy=current.sharing_policy,
+                ),
+                evaluation=evaluation,
+                revision=committed.revision + 1,
+            )
+            self._items[reg_id] = updated
+            return updated

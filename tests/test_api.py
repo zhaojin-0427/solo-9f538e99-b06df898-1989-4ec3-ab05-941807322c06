@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from fastapi.testclient import TestClient
 
+from app import service
 from app.main import app
+from app.model import ModelError
 
 
 @pytest.fixture()
@@ -207,6 +213,196 @@ def test_create_rejects_invalid_geometry_without_storing(client):
     assert response.status_code == 422
     after = len(client.get("/registrations").json()["registrations"])
     assert after == before
+
+
+# ---------------------------------------------------------------------------
+# PATCH merge semantics and concurrency
+# ---------------------------------------------------------------------------
+
+def test_patch_merges_only_the_fields_it_carries(client):
+    reg_id = client.post("/registrations", json=SHARED).json()["id"]
+    url = f"/registrations/{reg_id}/slots/S"
+
+    # workstation 1 changes only the displacement
+    body = client.patch(url, json={"displacement": 7}).json()
+    assert body["slots"][0]["displacement"] == 7
+    assert body["slots"][0]["blocked"] is False
+
+    # workstation 2 changes only the blocked flag; the displacement must stay
+    body = client.patch(url, json={"blocked": True}).json()
+    assert body["slots"][0]["displacement"] == 7
+    assert body["slots"][0]["blocked"] is True
+
+    # and the merged state is what a fresh read returns
+    fetched = client.get(f"/registrations/{reg_id}").json()
+    assert fetched["slots"][0]["displacement"] == 7
+    assert fetched["slots"][0]["blocked"] is True
+    assert fetched["result"]["feasible"] is False
+
+
+def test_revision_increases_with_each_save(client):
+    reg_id = client.post("/registrations", json=SHARED).json()["id"]
+    url = f"/registrations/{reg_id}/slots/S"
+    first = client.patch(url, json={"displacement": 3}).json()
+    second = client.patch(url, json={"blocked": True}).json()
+    assert first["revision"] == 2
+    assert second["revision"] == 3
+    assert client.get(f"/registrations/{reg_id}").json()["revision"] == 3
+
+
+def test_concurrent_slot_patches_do_not_lose_updates(client, monkeypatch):
+    """Two workstations patch displacement and blocked at the same time.
+
+    Every request must merge only its own fields into the latest committed
+    state; a later save may not revert the other field.
+    """
+    original = service.run_evaluation
+
+    def slowing(mask, slots, policy):
+        time.sleep(0.02)  # widen the read-modify-write window
+        return original(mask, slots, policy)
+
+    reg_id = client.post("/registrations", json=SHARED).json()["id"]
+    monkeypatch.setattr(service, "run_evaluation", slowing)
+    url = f"/registrations/{reg_id}/slots/S"
+
+    def worker(i):
+        if i % 2 == 0:
+            response = client.patch(url, json={"displacement": 7})
+        else:
+            response = client.patch(url, json={"blocked": True})
+        assert response.status_code == 200
+        return i, response.json()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(worker, range(16)))
+
+    # every response reflects its own save: distinct revisions, own field applied
+    revisions = [body["revision"] for _, body in outcomes]
+    assert len(set(revisions)) == len(outcomes)
+    for i, body in outcomes:
+        slot = body["slots"][0]
+        if i % 2 == 0:
+            assert slot["displacement"] == 7
+        else:
+            assert slot["blocked"] is True
+
+    # the final committed state keeps both fields
+    final = client.get(f"/registrations/{reg_id}").json()
+    assert final["slots"][0]["displacement"] == 7
+    assert final["slots"][0]["blocked"] is True
+    assert final["result"]["feasible"] is False
+    assert final["revision"] == max(revisions)
+
+
+def _blocking_evaluation(monkeypatch, marker, entered, release):
+    """Run recomputes normally except the marked one, which pauses."""
+    original = service.run_evaluation
+
+    def wrapper(mask, slots, policy):
+        if any(s.displacement == marker for s in slots):
+            entered.set()
+            assert release.wait(timeout=10)
+        return original(mask, slots, policy)
+
+    monkeypatch.setattr(service, "run_evaluation", wrapper)
+
+
+def test_read_during_recompute_returns_last_effective_state(client, monkeypatch):
+    reg_id = client.post("/registrations", json=SHARED).json()["id"]
+    before = client.get(f"/registrations/{reg_id}").json()
+    assert before["revision"] == 1
+
+    entered = threading.Event()
+    release = threading.Event()
+    _blocking_evaluation(monkeypatch, marker=999, entered=entered, release=release)
+
+    outcome = {}
+
+    def do_patch():
+        outcome["response"] = client.patch(
+            f"/registrations/{reg_id}/slots/S", json={"displacement": 999}
+        )
+
+    thread = threading.Thread(target=do_patch)
+    thread.start()
+    assert entered.wait(timeout=5)
+    try:
+        # while the recompute is still running, the last effective pair is served
+        during = client.get(f"/registrations/{reg_id}").json()
+        assert during["revision"] == 1
+        assert during["slots"][0]["displacement"] == 1
+        assert during["result"]["seconds_per_row"] == 2
+    finally:
+        release.set()
+    thread.join(timeout=10)
+
+    saved = outcome["response"].json()
+    assert outcome["response"].status_code == 200
+    assert saved["revision"] == 2
+    assert saved["slots"][0]["displacement"] == 999
+    after = client.get(f"/registrations/{reg_id}").json()
+    assert after["revision"] == 2
+    assert after["slots"][0]["displacement"] == 999
+
+
+def test_other_registration_modifiable_during_recompute(client, monkeypatch):
+    reg_a = client.post("/registrations", json=SHARED).json()["id"]
+    reg_b = client.post("/registrations", json=SHARED).json()["id"]
+
+    entered = threading.Event()
+    release = threading.Event()
+    _blocking_evaluation(monkeypatch, marker=999, entered=entered, release=release)
+
+    outcome = {}
+
+    def do_patch():
+        outcome["response"] = client.patch(
+            f"/registrations/{reg_a}/slots/S", json={"displacement": 999}
+        )
+
+    thread = threading.Thread(target=do_patch)
+    thread.start()
+    assert entered.wait(timeout=5)
+    try:
+        # registration B is not affected by A's ongoing recompute
+        other = client.patch(f"/registrations/{reg_b}/slots/S", json={"displacement": 4})
+        assert other.status_code == 200
+        assert other.json()["result"]["seconds_per_row"] == 1
+    finally:
+        release.set()
+    thread.join(timeout=10)
+    assert outcome["response"].status_code == 200
+
+
+def test_failed_recompute_rolls_back_only_this_request(client, monkeypatch):
+    reg_id = client.post("/registrations", json=SHARED).json()["id"]
+    before = client.get(f"/registrations/{reg_id}").json()
+
+    original = service.run_evaluation
+
+    def failing(mask, slots, policy):
+        if any(s.displacement == 555 for s in slots):
+            raise ModelError("injected recompute failure")
+        return original(mask, slots, policy)
+
+    monkeypatch.setattr(service, "run_evaluation", failing)
+
+    failed = client.patch(f"/registrations/{reg_id}/slots/S", json={"displacement": 555})
+    assert failed.status_code == 422
+    assert "injected recompute failure" in failed.text
+
+    # the registration keeps its last effective values and conclusions
+    after = client.get(f"/registrations/{reg_id}").json()
+    assert after["revision"] == before["revision"]
+    assert after["slots"] == before["slots"]
+    assert after["result"]["seconds_per_row"] == before["result"]["seconds_per_row"]
+
+    # and the next save goes through unaffected
+    ok = client.patch(f"/registrations/{reg_id}/slots/S", json={"displacement": 4})
+    assert ok.status_code == 200
+    assert ok.json()["revision"] == before["revision"] + 1
+    assert ok.json()["result"]["seconds_per_row"] == 1
 
 
 # ---------------------------------------------------------------------------

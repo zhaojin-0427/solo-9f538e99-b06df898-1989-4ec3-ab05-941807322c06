@@ -200,6 +200,9 @@ class CheckResultOut(BaseModel):
 
 class RegistrationOut(BaseModel):
     id: str
+    revision: int = Field(
+        description="登记版本号：每次成功保存递增；回包与本次保存的槽值、结论一一对应。"
+    )
     mask: List[str]
     slots: List[SlotIn]
     sharing_policy: SharingPolicy
@@ -208,6 +211,7 @@ class RegistrationOut(BaseModel):
 
 class RegistrationSummary(BaseModel):
     id: str
+    revision: int
     rows: int
     cols: int
     slot_count: int
